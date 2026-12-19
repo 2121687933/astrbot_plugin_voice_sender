@@ -2,6 +2,7 @@
 
 from .audio import AudioError, describe, fmt_size, sniff_ext, validate, wav_duration
 from .state import MODE_TEXT, MODE_VOICE, MODES, RateLimiter, SessionState
+from .stt import VoiceTranscriber
 from .tts import DEFAULT_TIMEOUT, TTSError, TTSClient, explain_error, normalize_base
 
 __all__ = [
@@ -14,6 +15,7 @@ __all__ = [
     "SessionState",
     "TTSError",
     "TTSClient",
+    "VoiceTranscriber",
     "describe",
     "explain_error",
     "fmt_size",
