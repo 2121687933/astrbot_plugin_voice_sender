@@ -21,6 +21,7 @@ from voicekit import (  # noqa: E402
     SessionState,
     TTSError,
     TTSClient,
+    VoiceTranscriber,
     describe,
     explain_error,
     fmt_size,
@@ -166,6 +167,25 @@ def main() -> int:
         plain = explain_error(500, b"internal error")
         check("未知错误带状态码", "HTTP 500" in plain, plain)
         check("非 JSON 也能兜住", isinstance(explain_error(400, b"<html>oops</html>"), str))
+
+        print("[语音转文字]")
+        check("中文间空白清理", VoiceTranscriber.normalize_text(" 你 好\n世 界  ") == "你好世界")
+        check("空文本归一化", VoiceTranscriber.normalize_text(None) == "")
+        check("文本截断 500 字", len(VoiceTranscriber.normalize_text("啊" * 600)) == 500)
+
+        no_legacy = VoiceTranscriber(root / "voice_data", legacy_data_dir=root / "missing_legacy")
+        check(
+            "无旧模型时回退本插件目录",
+            no_legacy.model_dir == root / "voice_data" / "faster-whisper-tiny",
+            str(no_legacy.model_dir),
+        )
+        legacy_model = root / "legacy" / "faster-whisper-tiny"
+        legacy_model.mkdir(parents=True)
+        (legacy_model / "model.bin").write_bytes(b"\x00" * 16)
+        with_legacy = VoiceTranscriber(root / "voice_data", legacy_data_dir=root / "legacy")
+        check("有旧模型时沿用旧目录", with_legacy.model_dir == legacy_model, str(with_legacy.model_dir))
+        custom = VoiceTranscriber(root / "d", whisper_model_dir="models/custom")
+        check("自定义相对模型路径", custom.model_dir == root / "d" / "models" / "custom", str(custom.model_dir))
 
     print(f"\n结果：{OK} 通过，{FAIL} 失败")
     return 1 if FAIL else 0
