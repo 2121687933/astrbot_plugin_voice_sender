@@ -1,10 +1,12 @@
-"""发语音 —— 把文字变成语音发到 QQ，音色和 TTS-RVC 插件共用。
+"""发语音 —— 把文字变成语音发到 QQ，同时听懂语音消息。
 
 设计上的取舍：
 - 合成交给配套的 tts-rvc-service（和 TTS-RVC 语音回复插件是同一个服务），
   本插件只管「怎么让你想发的时候发出去」，避免重复实现 TTS + RVC。
 - 没填服务地址时自动去读 TTS-RVC 插件的配置，做到装了就联动、不用重复配。
 - 发出去的是 Record 语音段；合成失败一律退回文字提示，不吞消息。
+- 收到语音消息时先转写成文字注入上下文；原「语音转文字」插件的功能已内置到
+  本插件，模型和数据继续沿用原插件的数据目录。
 """
 
 from __future__ import annotations
@@ -41,20 +43,23 @@ from .voicekit import (
     SessionState,
     TTSError,
     TTSClient,
+    VoiceTranscriber,
     describe,
     validate,
 )
 
 PLUGIN_NAME = "astrbot_plugin_voice_sender"
+LEGACY_STT_PLUGIN = "astrbot_plugin_voice_stt"
 TTS_RVC_PLUGIN = "astrbot_plugin_tts_rvc"
 DEFAULT_SERVICE = "http://127.0.0.1:9880"
 MAX_TEXT = 300
 DETECT_INTERVAL = 30.0
 
-HELP_TEXT = """我把文字变成语音发出去，音色跟 TTS-RVC 插件共用。
+HELP_TEXT = """我既能发语音，也能听懂你发来的语音。
 
 默认是自动的：机器人每次回复都会转成语音，不用打指令。
 想切换成文字，就发 /语音开关；再发一次又切回语音。
+别人发语音消息时，我会先转成文字交给 AI，再用文字回复你。
 
 /语音开关          语音和文字之间来回切（也能用 /vswitch）
 /语音开关 语音     这个会话之后都发语音
@@ -64,7 +69,7 @@ HELP_TEXT = """我把文字变成语音发出去，音色跟 TTS-RVC 插件共�
 /发语音 <路径|URL>  把现成的音频发成语音（/vsend）
 /音色列表          看声音服务里有哪些音色（/vvoices）
 /设置音色 <id>      换当前会话的音色（/vset）
-/语音配置          看服务地址、健康状态（/vinfo）
+/语音配置          看服务地址、健康状态和转文字状态（/vinfo）
 /语音帮助          就是这条（/vhelp）
 
 语音服务要先跑起来，默认地址 http://127.0.0.1:9880。
@@ -74,14 +79,22 @@ HELP_TEXT = """我把文字变成语音发出去，音色跟 TTS-RVC 插件共�
 @register(
     PLUGIN_NAME,
     "大肥鱼",
-    "让机器人开口说话，回复自动转语音，也能一句话切回文字",
-    "1.1.0",
+    "语音发送与转写：回复自动转语音，也把收到的语音转成文字交给 AI",
+    "2.0.0",
 )
 class VoiceSenderPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config = config if config is not None else {}
         self.data_dir = self._data_dir()
+        self.stt = VoiceTranscriber(
+            self.data_dir,
+            legacy_data_dir=self._legacy_stt_dir(),
+            whisper_model_dir=str(self._cfg("stt_whisper_model_dir", "") or ""),
+            ffmpeg_path=str(self._cfg("stt_ffmpeg_path", "/usr/bin/ffmpeg") or "/usr/bin/ffmpeg"),
+            max_audio_mb=self._cfg("stt_max_audio_mb", 15.0),
+            logger=logger,
+        )
         self.client = TTSClient(
             self.data_dir / "cache",
             timeout=float(self._cfg("timeout", 90.0)),
@@ -92,6 +105,11 @@ class VoiceSenderPlugin(Star):
         self._last_detect = 0.0
         self._detected_from = ""
         self.refresh_service(force=True)
+        logger.info(
+            "[voice_sender] 语音转文字模型：%s（%s）",
+            self.stt.model_dir,
+            "可用" if self.stt.model_ready() else "未找到",
+        )
 
     # ------------------------------------------------------------------ 基础
 
@@ -130,6 +148,13 @@ class VoiceSenderPlugin(Star):
                 target = Path(__file__).resolve().parent / "data"
         target.mkdir(parents=True, exist_ok=True)
         return target
+
+    def _legacy_stt_dir(self) -> Path | None:
+        """原「语音转文字」插件的数据目录，模型和旧配置仍然留在那里。"""
+        root = self._astrbot_data_root()
+        if root is None:
+            return None
+        return root / "plugin_data" / LEGACY_STT_PLUGIN
 
     # ------------------------------------------------------ 服务地址（联动）
 
@@ -538,6 +563,12 @@ class VoiceSenderPlugin(Star):
         lines.append(f"当前音色：{self._voice_of(event) or '默认'}")
         lines.append(f"会话覆盖：{self.state.get_voice(umo) or '无'}")
         lines.append(f"回复方式：{self._mode_label(event)}")
+        lines.append(
+            "语音转文字："
+            + ("开启" if bool(self._cfg("stt_enabled", True)) else "关闭")
+            + "｜模型"
+            + ("已就绪" if self.stt.model_ready() else "未找到")
+        )
         lines.append(f"本分钟剩余次数：{self.limiter.remaining(umo)}")
         try:
             cached = len(list((self.data_dir / "cache").glob("*.wav")))
@@ -606,6 +637,65 @@ class VoiceSenderPlugin(Star):
 
     async def _impl_help(self, event: AstrMessageEvent):
         yield event.plain_result(HELP_TEXT)
+
+    # ---------------------------------------------------------- 语音转文字
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
+    async def transcribe_voice(self, event: AstrMessageEvent):
+        """收到语音消息时先转写，再注入上下文给 AI 使用。"""
+        if not bool(self._cfg("stt_enabled", True)):
+            return
+        if event.get_extra("voice_transcribed"):
+            return
+
+        records = [
+            comp
+            for comp in (getattr(getattr(event, "message_obj", None), "message", []) or [])
+            if isinstance(comp, Record)
+        ]
+        if not records:
+            return
+
+        event.set_extra("voice_transcribed", True)
+        texts: list[str] = []
+        for record in records[:2]:
+            try:
+                path = await record.convert_to_file_path()
+            except Exception as exc:  # noqa: BLE001 - 取不到的语音跳过，不阻断消息
+                logger.warning("[voice_sender] 获取语音文件失败: %s", exc)
+                continue
+            if not path:
+                continue
+            text = await self.stt.transcribe(path)
+            if text:
+                texts.append(text)
+                logger.info("[voice_sender] 语音转文字: %s", text[:80])
+
+        if not texts:
+            texts = ["（语音没识别清楚，可以再发一遍或打字）"]
+        block = (
+            "<voice_transcript>\n"
+            "用户发来了语音，以下是语音识别的文字，可能有错字，请按语义理解并用文字回复：\n"
+            + "\n".join(texts)
+            + "\n</voice_transcript>"
+        )
+        old = event.get_extra("voice_transcript_block", "")
+        event.set_extra("voice_transcript_block", (old + "\n" + block).strip())
+
+    @filter.on_llm_request(priority=100)
+    async def inject_voice_transcript(self, event: AstrMessageEvent, req):
+        """把转写结果注入 LLM 请求，保留原语音转文字插件的消息格式。"""
+        block = event.get_extra("voice_transcript_block", "")
+        if not block:
+            return
+        try:
+            from astrbot.core.agent.message import TextPart
+
+            if req.extra_user_content_parts is None:
+                req.extra_user_content_parts = []
+            req.extra_user_content_parts.append(TextPart(text=block))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[voice_sender] 语音文字注入失败: %s", exc)
 
     # ---------------------------------------------------------------- 指令
 
