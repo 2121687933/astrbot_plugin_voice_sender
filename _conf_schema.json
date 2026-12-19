@@ -1,6 +1,6 @@
 {
   "enabled": {
-    "description": "总开关",
+    "description": "语音发送总开关（不影响语音转文字）",
     "type": "bool",
     "default": true
   },
@@ -100,5 +100,25 @@
     "description": "每个会话每分钟最多合成几次，0 表示不限制",
     "type": "int",
     "default": 6
+  },
+  "stt_enabled": {
+    "description": "语音转文字：收到语音消息后转写成文字交给 AI（原语音转文字插件的功能）",
+    "type": "bool",
+    "default": true
+  },
+  "stt_whisper_model_dir": {
+    "description": "faster-whisper 模型目录；留空自动使用原语音转文字插件的数据目录，没有则用本插件数据目录下的 faster-whisper-tiny",
+    "type": "string",
+    "default": ""
+  },
+  "stt_ffmpeg_path": {
+    "description": "ffmpeg 可执行文件路径，用于把语音转换成 16k 单声道 wav",
+    "type": "string",
+    "default": "/usr/bin/ffmpeg"
+  },
+  "stt_max_audio_mb": {
+    "description": "单条待转写语音的大小上限（MB），0 表示不限制",
+    "type": "float",
+    "default": 15.0
   }
 }
