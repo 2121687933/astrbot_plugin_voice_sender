@@ -63,6 +63,12 @@ class AstrMessageEvent:
         self._admin = admin
         self.sent = []
         self.result = None
+        self.extras = {}
+        self.message_obj = type("MessageObj", (), {"message": []})()
+    def get_extra(self, key, default=None):
+        return self.extras.get(key, default)
+    def set_extra(self, key, value):
+        self.extras[key] = value
     def get_group_id(self):
         return self._gid
     def get_sender_id(self):
@@ -91,8 +97,20 @@ class _Filter:
             DECORATING.append(fn)
             return fn
         return deco
+    def event_message_type(self, event_type, priority=0):
+        def deco(fn):
+            return fn
+        return deco
+    def on_llm_request(self, priority=0):
+        def deco(fn):
+            return fn
+        return deco
+
+class EventMessageType:
+    ALL = "all"
 
 filter = _Filter()
+filter.EventMessageType = EventMessageType
 
 class MessageChain:
     def __init__(self, chain=None):
@@ -136,6 +154,8 @@ class Record:
         self.file = file
         self.url = kw.get("url", "")
         self.path = kw.get("path", "")
+    async def convert_to_file_path(self):
+        return self.file
 
 class Plain:
     def __init__(self, text=""):
@@ -147,6 +167,11 @@ class Plain:
     write(
         root / "astrbot" / "core" / "utils" / "astrbot_path.py",
         'def get_astrbot_data_path():\n    return r"%s"\n' % data_root,
+    )
+    write(root / "astrbot" / "core" / "agent" / "__init__.py", "")
+    write(
+        root / "astrbot" / "core" / "agent" / "message.py",
+        "class TextPart:\n    def __init__(self, text=''):\n        self.text = text\n",
     )
 
 
@@ -188,7 +213,7 @@ def main() -> int:
     meta = getattr(mod.VoiceSenderPlugin, "__plugin_meta__", ())
     check(
         "register 元数据",
-        meta[:2] == (mod.PLUGIN_NAME, "大肥鱼") and meta[3] == "1.1.0",
+        meta[:2] == (mod.PLUGIN_NAME, "大肥鱼") and meta[3] == "2.0.0",
         str(meta),
     )
 
@@ -325,6 +350,40 @@ def main() -> int:
         results = asyncio.run(drain(tight._impl_say(AstrMessageEvent("说 hi", "u", "1", "42"))))
         replies.append(results[0])
     check("第 3 次被限流", replies[2][0] == "plain" and "太快" in replies[2][1], replies[2][1])
+
+    print("[语音转文字]")
+    check("STT 默认开启", plugin._cfg("stt_enabled", True) is True)
+    check(
+        "STT 模型目录可解析",
+        str(plugin.stt.model_dir).endswith("faster-whisper-tiny"),
+        str(plugin.stt.model_dir),
+    )
+
+    async def fake_transcribe(path):
+        return "你好 世界"
+
+    plugin.stt.transcribe = fake_transcribe  # type: ignore[method-assign]
+    ev_stt = AstrMessageEvent("", "aiocqhttp:friend:9", "", "42")
+    ev_stt.message_obj.message = [Record(file=str(wav))]
+    asyncio.run(plugin.transcribe_voice(ev_stt))
+    check("语音事件会转写", ev_stt.get_extra("voice_transcribed") is True)
+    check(
+        "转写结果进入上下文块",
+        "你好 世界" in ev_stt.get_extra("voice_transcript_block", ""),
+        ev_stt.get_extra("voice_transcript_block", ""),
+    )
+
+    class FakeReq:
+        extra_user_content_parts = None
+
+    req = FakeReq()
+    asyncio.run(plugin.inject_voice_transcript(ev_stt, req))
+    check(
+        "转写块注入 LLM 请求",
+        bool(req.extra_user_content_parts)
+        and req.extra_user_content_parts[0].text.startswith("<voice_transcript>"),
+        str(req.extra_user_content_parts),
+    )
 
     print("[自动语音]")
 
